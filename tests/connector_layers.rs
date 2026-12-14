@@ -2,14 +2,87 @@
 #![cfg(not(feature = "rustls-tls-manual-roots-no-provider"))]
 mod support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::join_all;
+use tokio::sync::{mpsc, Notify};
 use tower::layer::util::Identity;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::timeout::TimeoutLayer;
 
 use support::{delay_layer::DelayLayer, server};
+
+struct ConnectionGuard(mpsc::UnboundedSender<()>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+#[tokio::test]
+async fn connection_guard_outlives_a_request_on_a_pooled_connection() {
+    let server = server::http(|_| async { http::Response::default() });
+    let url = format!("http://{}", server.addr());
+    let (drops, mut dropped) = mpsc::unbounded_channel();
+    let (dials, mut dialed) = mpsc::unbounded_channel();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connection_guard(move || {
+            dials.send(()).unwrap();
+            ConnectionGuard(drops.clone())
+        })
+        .build()
+        .unwrap();
+
+    assert!(client.get(url).send().await.unwrap().status().is_success());
+    assert!(dialed.try_recv().is_ok());
+    assert!(
+        dropped.try_recv().is_err(),
+        "the pooled connection still owns the guard"
+    );
+
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(3), dropped.recv())
+        .await
+        .expect("the transport closed")
+        .expect("the guard dropped");
+}
+
+#[tokio::test]
+async fn connection_guard_releases_when_a_pending_dial_is_cancelled() {
+    let server = server::http(|_| async { http::Response::default() });
+    let url = format!("http://{}", server.addr());
+    let (drops, mut dropped) = mpsc::unbounded_channel();
+    let dialed = Arc::new(Notify::new());
+    let signal = dialed.clone();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connector_layer(DelayLayer::new(Duration::from_secs(60)))
+        .connection_guard(move || {
+            signal.notify_one();
+            ConnectionGuard(drops.clone())
+        })
+        .build()
+        .unwrap();
+    let pending = tokio::spawn(client.get(url).send());
+
+    tokio::time::timeout(Duration::from_secs(3), dialed.notified())
+        .await
+        .expect("the dial acquired its guard before entering the inner connector");
+    assert!(
+        dropped.try_recv().is_err(),
+        "the pending dial owns the guard"
+    );
+
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(3), dropped.recv())
+        .await
+        .expect("the dial dropped")
+        .expect("the guard dropped");
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
