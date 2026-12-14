@@ -33,6 +33,10 @@ use sealed::{Conn, Unnameable};
 
 pub(crate) type HttpConnector = hyper_util::client::legacy::connect::HttpConnector<DynResolver>;
 
+type ConnectionGuard = Box<dyn Send + Sync>;
+type ConnectionGuardFuture = Pin<Box<dyn Future<Output = Result<ConnectionGuard, BoxError>> + Send>>;
+pub(crate) type ConnectionGuardFactory = Arc<dyn Fn() -> ConnectionGuardFuture + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) enum Connector {
     // base service, with or without an embedded timeout
@@ -40,6 +44,7 @@ pub(crate) enum Connector {
     // at least one custom layer along with maybe an outer timeout layer
     // from `builder.connect_timeout()`
     WithLayers(BoxCloneSyncService<Unnameable, Conn, BoxError>),
+    Guarded(Box<Connector>, ConnectionGuardFactory),
 }
 
 impl Service<Uri> for Connector {
@@ -51,6 +56,7 @@ impl Service<Uri> for Connector {
         match self {
             Connector::Simple(service) => service.poll_ready(cx),
             Connector::WithLayers(service) => service.poll_ready(cx),
+            Connector::Guarded(service, _) => service.poll_ready(cx),
         }
     }
 
@@ -58,6 +64,19 @@ impl Service<Uri> for Connector {
         match self {
             Connector::Simple(service) => service.call(dst),
             Connector::WithLayers(service) => service.call(Unnameable(dst)),
+            Connector::Guarded(service, factory) => {
+                // The instance polled ready may own a tower permit.
+                let replacement = service.clone();
+                let mut ready = std::mem::replace(service, replacement);
+                let admission = factory();
+                Box::pin(async move {
+                    let guard = admission.await?;
+                    // This future is created after the guard so cancellation drops it first.
+                    let mut connection = ready.call(dst).await?;
+                    connection.guard = Some(guard);
+                    Ok(connection)
+                })
+            }
         }
     }
 }
@@ -559,6 +578,7 @@ impl ConnectorService {
                         inner: self.verbose.wrap(NativeTlsConn { inner: io }),
                         is_proxy: false,
                         tls_info: self.tls_info,
+                        guard: None,
                     });
                 }
             }
@@ -584,6 +604,7 @@ impl ConnectorService {
                         inner: self.verbose.wrap(RustlsTlsConn { inner: io }),
                         is_proxy: false,
                         tls_info: false,
+                        guard: None,
                     });
                 }
             }
@@ -594,6 +615,7 @@ impl ConnectorService {
                     inner: self.verbose.wrap(TokioIo::new(conn)),
                     is_proxy: false,
                     tls_info: false,
+                    guard: None,
                 });
             }
         }
@@ -606,6 +628,7 @@ impl ConnectorService {
                 inner: self.verbose.wrap(TokioIo::new(tcp)),
                 is_proxy: false,
                 tls_info: false,
+                guard: None,
             })
             .map_err(Into::into)
     }
@@ -619,6 +642,7 @@ impl ConnectorService {
                     inner: self.verbose.wrap(io),
                     is_proxy,
                     tls_info: false,
+                    guard: None,
                 })
             }
             #[cfg(feature = "default-tls")]
@@ -651,12 +675,14 @@ impl ConnectorService {
                         inner: self.verbose.wrap(NativeTlsConn { inner: stream }),
                         is_proxy,
                         tls_info: self.tls_info,
+                        guard: None,
                     })
                 } else {
                     Ok(Conn {
                         inner: self.verbose.wrap(io),
                         is_proxy,
                         tls_info: false,
+                        guard: None,
                     })
                 }
             }
@@ -683,12 +709,14 @@ impl ConnectorService {
                         inner: self.verbose.wrap(RustlsTlsConn { inner: stream }),
                         is_proxy,
                         tls_info: self.tls_info,
+                        guard: None,
                     })
                 } else {
                     Ok(Conn {
                         inner: self.verbose.wrap(io),
                         is_proxy,
                         tls_info: false,
+                        guard: None,
                     })
                 }
             }
@@ -736,6 +764,7 @@ impl ConnectorService {
                     inner: self.verbose.wrap(io),
                     is_proxy,
                     tls_info: false,
+                    guard: None,
                 })
             }
             #[cfg(feature = "default-tls")]
@@ -749,12 +778,14 @@ impl ConnectorService {
                         inner: self.verbose.wrap(NativeTlsConn { inner: stream }),
                         is_proxy,
                         tls_info: self.tls_info,
+                        guard: None,
                     })
                 } else {
                     Ok(Conn {
                         inner: self.verbose.wrap(io),
                         is_proxy,
                         tls_info: false,
+                        guard: None,
                     })
                 }
             }
@@ -768,12 +799,14 @@ impl ConnectorService {
                         inner: self.verbose.wrap(RustlsTlsConn { inner: stream }),
                         is_proxy,
                         tls_info: self.tls_info,
+                        guard: None,
                     })
                 } else {
                     Ok(Conn {
                         inner: self.verbose.wrap(io),
                         is_proxy,
                         tls_info: false,
+                        guard: None,
                     })
                 }
             }
@@ -834,6 +867,7 @@ impl ConnectorService {
                         }),
                         is_proxy: false,
                         tls_info: false,
+                        guard: None,
                     });
                 }
             }
@@ -881,6 +915,7 @@ impl ConnectorService {
                         }),
                         is_proxy: false,
                         tls_info: false,
+                        guard: None,
                     });
                 }
             }
@@ -1301,6 +1336,8 @@ pub(crate) mod sealed {
             pub(super) is_proxy: bool,
             // Only needed for __tls, but #[cfg()] on fields breaks pin_project!
             pub(super) tls_info: bool,
+            // Fields drop in declaration order. The transport drops before the guard.
+            pub(super) guard: Option<ConnectionGuard>,
         }
     }
 

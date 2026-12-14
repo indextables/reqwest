@@ -23,7 +23,7 @@ use crate::connect::uds::UnixSocketProvider;
 use crate::connect::windows_named_pipe::WindowsNamedPipeProvider;
 use crate::connect::{
     sealed::{Conn, Unnameable},
-    BoxedConnectorLayer, BoxedConnectorService, Connector, ConnectorBuilder,
+    BoxedConnectorLayer, BoxedConnectorService, ConnectionGuardFactory, Connector, ConnectorBuilder,
 };
 #[cfg(feature = "cookies")]
 use crate::cookie;
@@ -204,6 +204,7 @@ struct Config {
     #[cfg(feature = "__tls")]
     tls: TlsBackend,
     connector_layers: Vec<BoxedConnectorLayer>,
+    connection_guard: Option<ConnectionGuardFactory>,
     http_version_pref: HttpVersionPref,
     http09_responses: bool,
     http1_title_case_headers: bool,
@@ -333,6 +334,7 @@ impl ClientBuilder {
                 #[cfg(feature = "__tls")]
                 tls: TlsBackend::default(),
                 connector_layers: Vec::new(),
+                connection_guard: None,
                 http_version_pref: HttpVersionPref::All,
                 http09_responses: false,
                 http1_title_case_headers: false,
@@ -1005,7 +1007,11 @@ impl ClientBuilder {
             Some(format!("{:?}", &config.redirect_policy))
         };
 
-        let hyper_client = builder.build(connector_builder.build(config.connector_layers));
+        let mut connector = connector_builder.build(config.connector_layers);
+        if let Some(factory) = config.connection_guard {
+            connector = Connector::Guarded(Box::new(connector), factory);
+        }
+        let hyper_client = builder.build(connector);
         let hyper_service = HyperService {
             hyper: hyper_client,
         };
@@ -2420,6 +2426,27 @@ impl ClientBuilder {
     #[cfg_attr(docsrs, doc(cfg(all(reqwest_unstable, feature = "http3",))))]
     pub fn http3_send_grease(mut self, enabled: bool) -> ClientBuilder {
         self.config.h3_send_grease = Some(enabled);
+        self
+    }
+
+    /// Obtains a guard before attempting to establish an HTTP/1 or HTTP/2 connection.
+    ///
+    /// Returning an error refuses the connection. On success the guard lives with the
+    /// transport, including while the connection is idle in the pool. On failure or
+    /// cancellation it is dropped after the connection attempt is torn down. The
+    /// factory is called for new connections, including speculative connections.
+    pub fn connection_guard<F, A, G>(mut self, factory: F) -> ClientBuilder
+    where
+        F: Fn() -> A + Send + Sync + 'static,
+        A: std::future::Future<Output = Result<G, Box<dyn std::error::Error + Send + Sync>>>
+            + Send
+            + 'static,
+        G: Send + Sync + 'static,
+    {
+        self.config.connection_guard = Some(Arc::new(move || {
+            let admission = factory();
+            Box::pin(async move { Ok(Box::new(admission.await?) as Box<dyn Send + Sync>) })
+        }));
         self
     }
 

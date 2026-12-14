@@ -30,8 +30,12 @@ async fn connection_guard_outlives_a_request_on_a_pooled_connection() {
     let client = reqwest::Client::builder()
         .no_proxy()
         .connection_guard(move || {
-            dials.send(()).unwrap();
-            ConnectionGuard(drops.clone())
+            let dials = dials.clone();
+            let drops = drops.clone();
+            async move {
+                dials.send(()).unwrap();
+                Ok(ConnectionGuard(drops))
+            }
         })
         .build()
         .unwrap();
@@ -61,8 +65,12 @@ async fn connection_guard_releases_when_a_pending_dial_is_cancelled() {
         .no_proxy()
         .connector_layer(DelayLayer::new(Duration::from_secs(60)))
         .connection_guard(move || {
-            signal.notify_one();
-            ConnectionGuard(drops.clone())
+            let signal = signal.clone();
+            let drops = drops.clone();
+            async move {
+                signal.notify_one();
+                Ok(ConnectionGuard(drops))
+            }
         })
         .build()
         .unwrap();
@@ -82,6 +90,23 @@ async fn connection_guard_releases_when_a_pending_dial_is_cancelled() {
         .await
         .expect("the dial dropped")
         .expect("the guard dropped");
+}
+
+#[tokio::test]
+async fn connection_guard_can_refuse_a_dial() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connection_guard(|| async { Err::<(), _>("connection refused by guard".into()) })
+        .build()
+        .unwrap();
+    let error = client
+        .get(format!("http://{}", listener.local_addr().unwrap()))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("connection refused by guard"));
+    assert!(futures_util::FutureExt::now_or_never(listener.accept()).is_none());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
