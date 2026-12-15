@@ -658,6 +658,82 @@ impl ServerCertVerifier for NoVerifier {
 }
 
 #[cfg(feature = "__rustls")]
+pub(crate) struct OwnedServerVerifier {
+    verifier: std::sync::Arc<dyn ServerCertVerifier>,
+    // The verifier and its anchors are released before the owner.
+    _owner: Box<dyn Send + Sync>,
+}
+
+#[cfg(feature = "__rustls")]
+impl OwnedServerVerifier {
+    pub(crate) fn wrap(
+        verifier: std::sync::Arc<dyn ServerCertVerifier>,
+        owner: Option<Box<dyn Send + Sync>>,
+    ) -> std::sync::Arc<dyn ServerCertVerifier> {
+        match owner {
+            Some(owner) => std::sync::Arc::new(Self {
+                verifier,
+                _owner: owner,
+            }),
+            None => verifier,
+        }
+    }
+}
+
+#[cfg(feature = "__rustls")]
+impl fmt::Debug for OwnedServerVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedServerVerifier")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "__rustls")]
+impl ServerCertVerifier for OwnedServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TLSError> {
+        self.verifier
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TLSError> {
+        self.verifier.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TLSError> {
+        self.verifier.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.verifier.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.verifier.requires_raw_public_keys()
+    }
+
+    fn root_hint_subjects(&self) -> Option<&[rustls::DistinguishedName]> {
+        self.verifier.root_hint_subjects()
+    }
+}
+
+#[cfg(feature = "__rustls")]
 #[derive(Debug)]
 pub(crate) struct IgnoreHostname {
     roots: RootCertStore,

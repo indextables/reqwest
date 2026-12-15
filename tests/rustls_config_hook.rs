@@ -42,6 +42,42 @@ fn nested_hook_is_removed_on_unwind() {
     assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
 }
 
+#[test]
+fn native_root_loader_runs_before_config_capture_and_its_owner_follows_the_verifier() {
+    let owner = Arc::new(());
+    let weak = Arc::downgrade(&owner);
+    let captured = Arc::new(Mutex::new(None));
+    let save = captured.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let client = ClientBuilder::with_rustls_native_certs(
+        move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            let roots = rustls_native_certs::load_native_certs();
+            assert!(
+                !roots.certs.is_empty(),
+                "the test needs a native trust store"
+            );
+            Ok((roots, owner.clone()))
+        },
+        || {
+            ClientBuilder::with_rustls_config_hook(
+                move |config| *save.lock().unwrap() = Some(config.clone()),
+                || Client::builder().use_rustls_tls().build().unwrap(),
+            )
+        },
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    drop(client);
+    let config = captured.lock().unwrap().take().unwrap();
+    assert!(
+        weak.upgrade().is_some(),
+        "the shared verifier still owns the load"
+    );
+    drop(config);
+    assert!(weak.upgrade().is_none(), "the last verifier retired");
+}
+
 fn build_client() -> Client {
     Client::builder()
         .use_rustls_tls()

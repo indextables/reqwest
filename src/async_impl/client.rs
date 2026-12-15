@@ -23,7 +23,8 @@ use crate::connect::uds::UnixSocketProvider;
 use crate::connect::windows_named_pipe::WindowsNamedPipeProvider;
 use crate::connect::{
     sealed::{Conn, Unnameable},
-    BoxedConnectorLayer, BoxedConnectorService, ConnectionGuardFactory, Connector, ConnectorBuilder,
+    BoxedConnectorLayer, BoxedConnectorService, ConnectionGuardFactory, Connector,
+    ConnectorBuilder,
 };
 #[cfg(feature = "cookies")]
 use crate::cookie;
@@ -115,6 +116,18 @@ fn apply_rustls_config_hook(config: &mut rustls::ClientConfig) {
     if let Some(hook) = hook {
         hook(config);
     }
+}
+
+#[cfg(feature = "rustls-tls-native-roots-no-provider")]
+type NativeRoots = (rustls_native_certs::CertificateResult, Box<dyn Send + Sync>);
+
+#[cfg(feature = "rustls-tls-native-roots-no-provider")]
+type NativeRootsLoader = Arc<dyn Fn() -> Result<NativeRoots, BoxError> + Send + Sync>;
+
+#[cfg(feature = "rustls-tls-native-roots-no-provider")]
+thread_local! {
+    static NATIVE_ROOTS_LOADER: std::cell::RefCell<Option<NativeRootsLoader>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 enum HttpVersionPref {
@@ -320,6 +333,35 @@ impl ClientBuilder {
         }
 
         let _restore = Restore(RUSTLS_CONFIG_HOOK.with(|slot| slot.replace(Some(Arc::new(hook)))));
+        build()
+    }
+
+    /// Supplies native root certificates for Rustls clients constructed synchronously within
+    /// `build`, including clients built by a dependency. The native-root option must be enabled
+    /// on the client. A returned owner is kept by the verifier and shared by configurations
+    /// cloned from it. A loader error aborts client construction.
+    ///
+    /// The loader is thread-local and is restored when the scope returns or unwinds.
+    #[cfg(feature = "rustls-tls-native-roots-no-provider")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rustls-tls-native-roots")))]
+    pub fn with_rustls_native_certs<R, G: Send + Sync + 'static>(
+        load: impl Fn() -> Result<(rustls_native_certs::CertificateResult, G), BoxError>
+            + Send
+            + Sync
+            + 'static,
+        build: impl FnOnce() -> R,
+    ) -> R {
+        struct Restore(Option<NativeRootsLoader>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NATIVE_ROOTS_LOADER.with(|slot| slot.replace(self.0.take()));
+            }
+        }
+        let loader: NativeRootsLoader = Arc::new(move || {
+            let (roots, owner) = load()?;
+            Ok((roots, Box::new(owner)))
+        });
+        let _restore = Restore(NATIVE_ROOTS_LOADER.with(|slot| slot.replace(Some(loader))));
         build()
     }
 
@@ -728,7 +770,12 @@ impl ClientBuilder {
                 }
                 #[cfg(feature = "__rustls")]
                 TlsBackend::Rustls => {
-                    use crate::tls::{IgnoreHostname, NoVerifier};
+                    use crate::tls::{IgnoreHostname, NoVerifier, OwnedServerVerifier};
+
+                    #[cfg(feature = "rustls-tls-native-roots-no-provider")]
+                    let mut roots_owner = None;
+                    #[cfg(not(feature = "rustls-tls-native-roots-no-provider"))]
+                    let roots_owner = None;
 
                     // Set root certificates.
                     let mut root_cert_store = rustls::RootCertStore::empty();
@@ -746,7 +793,15 @@ impl ClientBuilder {
                         let mut valid_count = 0;
                         let mut invalid_count = 0;
 
-                        let load_results = rustls_native_certs::load_native_certs();
+                        let loader = NATIVE_ROOTS_LOADER.with(|slot| slot.borrow().clone());
+                        let load_results = match loader {
+                            Some(load) => {
+                                let (roots, owner) = load().map_err(crate::error::builder)?;
+                                roots_owner = Some(owner);
+                                roots
+                            }
+                            None => rustls_native_certs::load_native_certs(),
+                        };
                         for cert in load_results.certs {
                             // Continue on parsing errors, as native stores often include ancient or syntactically
                             // invalid certificates, like root certificates without any X509 extensions.
@@ -825,36 +880,36 @@ impl ClientBuilder {
                             .map_err(|_| crate::error::builder("invalid TLS versions"))?;
 
                     let config_builder = if !config.certs_verification {
+                        drop(root_cert_store);
                         config_builder
                             .dangerous()
                             .with_custom_certificate_verifier(Arc::new(NoVerifier))
                     } else if !config.hostname_verification {
-                        config_builder
-                            .dangerous()
-                            .with_custom_certificate_verifier(Arc::new(IgnoreHostname::new(
-                                root_cert_store,
-                                signature_algorithms,
-                            )))
+                        let verifier =
+                            Arc::new(IgnoreHostname::new(root_cert_store, signature_algorithms));
+                        config_builder.dangerous().with_custom_certificate_verifier(
+                            OwnedServerVerifier::wrap(verifier, roots_owner),
+                        )
+                    } else if config.crls.is_empty()
+                        && (roots_owner.is_none() || root_cert_store.is_empty())
+                    {
+                        config_builder.with_root_certificates(root_cert_store)
                     } else {
-                        if config.crls.is_empty() {
-                            config_builder.with_root_certificates(root_cert_store)
-                        } else {
-                            let crls = config
-                                .crls
-                                .iter()
-                                .map(|e| e.as_rustls_crl())
-                                .collect::<Vec<_>>();
-                            let verifier =
-                                rustls::client::WebPkiServerVerifier::builder_with_provider(
-                                    Arc::new(root_cert_store),
-                                    provider,
+                        let crls = config.crls.iter().map(|e| e.as_rustls_crl());
+                        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                            Arc::new(root_cert_store),
+                            provider,
+                        )
+                        .with_crls(crls)
+                        .build()
+                        .map_err(|_| crate::error::builder("invalid TLS verification settings"))?;
+                        match roots_owner {
+                            None => config_builder.with_webpki_verifier(verifier),
+                            Some(owner) => {
+                                config_builder.dangerous().with_custom_certificate_verifier(
+                                    OwnedServerVerifier::wrap(verifier, Some(owner)),
                                 )
-                                .with_crls(crls)
-                                .build()
-                                .map_err(|_| {
-                                    crate::error::builder("invalid TLS verification settings")
-                                })?;
-                            config_builder.with_webpki_verifier(verifier)
+                            }
                         }
                     };
 
