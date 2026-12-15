@@ -100,6 +100,23 @@ pub struct ClientBuilder {
     config: Config,
 }
 
+#[cfg(feature = "__rustls")]
+type RustlsConfigHook = Arc<dyn Fn(&mut rustls::ClientConfig) + Send + Sync>;
+
+#[cfg(feature = "__rustls")]
+thread_local! {
+    static RUSTLS_CONFIG_HOOK: std::cell::RefCell<Option<RustlsConfigHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "__rustls")]
+fn apply_rustls_config_hook(config: &mut rustls::ClientConfig) {
+    let hook = RUSTLS_CONFIG_HOOK.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook(config);
+    }
+}
+
 enum HttpVersionPref {
     Http1,
     #[cfg(feature = "http2")]
@@ -279,6 +296,33 @@ impl Default for ClientBuilder {
 }
 
 impl ClientBuilder {
+    /// Runs a synchronous client construction callback with a Rustls configuration hook.
+    ///
+    /// Clients built inside `build` on this thread run the hook after their Rustls
+    /// configuration is ready and before it is installed in the transport. This
+    /// also works when another library owns the `ClientBuilder`. A caller can
+    /// retain a clone of the configuration and use it with `use_preconfigured_tls`.
+    ///
+    /// The hook is scoped to the callback, including when it unwinds. An inner
+    /// scope takes precedence over any outer scope. Neither other threads nor
+    /// clients with other TLS backends run this hook.
+    #[cfg(feature = "__rustls")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rustls-tls")))]
+    pub fn with_rustls_config_hook<R>(
+        hook: impl Fn(&mut rustls::ClientConfig) + Send + Sync + 'static,
+        build: impl FnOnce() -> R,
+    ) -> R {
+        struct Restore(Option<RustlsConfigHook>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                RUSTLS_CONFIG_HOOK.with(|slot| slot.replace(self.0.take()));
+            }
+        }
+
+        let _restore = Restore(RUSTLS_CONFIG_HOOK.with(|slot| slot.replace(Some(Arc::new(hook)))));
+        build()
+    }
+
     /// Constructs a new `ClientBuilder`.
     ///
     /// This is the same as `Client::builder()`.
@@ -640,7 +684,8 @@ impl ClientBuilder {
                     config.tls_info,
                 ),
                 #[cfg(feature = "__rustls")]
-                TlsBackend::BuiltRustls(conn) => {
+                TlsBackend::BuiltRustls(mut conn) => {
+                    apply_rustls_config_hook(&mut conn);
                     #[cfg(feature = "http3")]
                     {
                         h3_connector = build_h3_connector(
@@ -843,6 +888,8 @@ impl ClientBuilder {
                             ];
                         }
                     }
+
+                    apply_rustls_config_hook(&mut tls);
 
                     #[cfg(feature = "http3")]
                     {
